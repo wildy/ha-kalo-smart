@@ -44,6 +44,10 @@ DEFAULT_RETRY_AFTER = 5.0
 # should fail visibly rather than hang.
 MAX_RETRY_AFTER_WAIT = 30.0
 
+# Pauses before repeating a write the backend answered with a 5xx. It does that
+# now and then for perfectly valid commands that succeed when sent again.
+WRITE_RETRY_DELAYS = (2.0, 5.0)
+
 
 class KaloSmartError(Exception):
     """Base error for this client."""
@@ -55,6 +59,10 @@ class KaloSmartAuthError(KaloSmartError):
 
 class KaloSmartConnectionError(KaloSmartError):
     """The backend could not be reached."""
+
+
+class KaloSmartServerError(KaloSmartError):
+    """The backend failed on its own side (HTTP 5xx)."""
 
 
 class KaloSmartRateLimitError(KaloSmartError):
@@ -85,9 +93,12 @@ async def _decode(response: Any, method: str, url: str) -> Any:
         response.raise_for_status()
     except ClientResponseError as err:
         body = await response.text()
-        raise KaloSmartError(
-            f"{method} {url} failed with {response.status}: {body[:200]}"
-        ) from err
+        kind = (
+            KaloSmartServerError
+            if response.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+            else KaloSmartError
+        )
+        raise kind(f"{method} {url} failed with {response.status}: {body[:200]}") from err
 
     if response.status == HTTPStatus.NO_CONTENT:
         return None
@@ -400,6 +411,22 @@ class KaloSmartApiClient:
             _rate_limit_retry=False,
         )
 
+    async def _write(self, method: str, url: str, *, json: Any) -> None:
+        """Send a command, repeating it when the backend answers with a 5xx.
+
+        Safe because every write sets an absolute value, so a command that did
+        get through before the error is merely sent twice.
+        """
+        for delay in WRITE_RETRY_DELAYS:
+            try:
+                await self._request(method, url, json=json)
+            except KaloSmartServerError as err:
+                _LOGGER.debug("%s; repeating in %.0fs", err, delay)
+                await asyncio.sleep(delay)
+            else:
+                return
+        await self._request(method, url, json=json)
+
     # -- reads --------------------------------------------------------------
 
     async def async_get_room_groups(self) -> list[dict[str, Any]]:
@@ -429,13 +456,13 @@ class KaloSmartApiClient:
 
     async def async_set_target_temperature(self, room_id: str, temperature: float) -> None:
         """Set a room's setpoint. The body is a bare JSON number."""
-        await self._request(
+        await self._write(
             "PUT", f"{BACKEND_BASE_URL}rooms/{_seg(room_id)}/temperature", json=temperature
         )
 
     async def async_set_room_off(self, room_id: str, off: bool) -> None:
         """Turn a room off, or hand control back to manual/schedule."""
-        await self._request(
+        await self._write(
             "PUT",
             f"{BACKEND_BASE_URL}v2/rooms/{_seg(room_id)}/operational-mode",
             json={"mode": MODE_OFF if off else MODE_ON},
@@ -443,25 +470,25 @@ class KaloSmartApiClient:
 
     async def async_set_schedule_active(self, room_id: str, active: bool) -> None:
         """Enable or disable a room's schedule (auto mode)."""
-        await self._request(
+        await self._write(
             "POST", f"{BACKEND_BASE_URL}schedulers/{_seg(room_id)}/state", json=active
         )
 
     async def async_set_open_window_detection(self, room_id: str, enabled: bool) -> None:
         """Toggle open-window detection for a room."""
-        await self._request(
+        await self._write(
             "PUT", f"{BACKEND_BASE_URL}rooms/{_seg(room_id)}/openWindowDetection", json=enabled
         )
 
     async def async_set_child_lock(self, eui: str, enabled: bool) -> None:
         """Toggle the child lock on one thermostat, addressed by bare EUI."""
-        await self._request(
+        await self._write(
             "PUT", f"{BACKEND_BASE_URL}devices/{_seg(eui)}/childLock", json=enabled
         )
 
     async def async_set_room_group_profile(self, room_group_id: str, profile: str) -> None:
         """Switch a home between the away and schedule profiles."""
-        await self._request(
+        await self._write(
             "PUT",
             f"{RESIDENT_DATA_BASE_URL}api/v1/room-groups/{_seg(room_group_id)}/profile",
             json={"name": profile},

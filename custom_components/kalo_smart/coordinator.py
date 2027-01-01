@@ -332,6 +332,10 @@ class KaloSmartCoordinator(DataUpdateCoordinator[KaloSmartData]):
         # Room names live on a different service and effectively never change,
         # so they are fetched once per home and cached.
         self._room_names: dict[str, dict[str, str]] = {}
+        # Writes go out one at a time, in the order they were asked for.
+        # Otherwise a repeated attempt at an old setpoint could land after, and
+        # overwrite, a newer one.
+        self._write_lock = asyncio.Lock()
 
     async def _async_update_data(self) -> KaloSmartData:
         """Pull the full picture, the way the app's own polling does."""
@@ -414,21 +418,36 @@ class KaloSmartCoordinator(DataUpdateCoordinator[KaloSmartData]):
         Writes are queued in the cloud and forwarded over LoRaWAN, so the
         refresh that follows usually still reports the old value. Entities
         write their new value optimistically and let the next poll correct it.
+
+        A failed write raises HomeAssistantError, so that automations can
+        handle it with continue_on_error. The refresh still runs: part of the
+        calls may have gone through, and after an auth error it is what starts
+        the reauthentication flow.
         """
+        try:
+            await self._async_send(*calls)
+        except HomeAssistantError:
+            await self.async_request_refresh()
+            raise
+        await self.async_request_refresh()
+
+    async def _async_send(self, *calls: Any) -> None:
+        """Run write calls in order, translating the client's errors."""
         pending = list(calls)
         try:
-            while pending:
-                await pending.pop(0)
+            async with self._write_lock:
+                while pending:
+                    await pending.pop(0)
         except KaloSmartAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except KaloSmartRateLimitError as err:
             raise HomeAssistantError(
                 "KALO Smart is rate limiting requests right now; try again shortly"
             ) from err
+        except KaloSmartError as err:
+            raise HomeAssistantError(f"KALO Smart did not accept the command: {err}") from err
         finally:
             # Whatever we never got to must be closed, or Python warns about a
             # coroutine that was never awaited.
             for call in pending:
                 call.close()
-
-        await self.async_request_refresh()
