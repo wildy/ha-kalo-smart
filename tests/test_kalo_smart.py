@@ -7,12 +7,15 @@ tests pin down the mapping from the backend's vocabulary to Home Assistant's.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 from aiohttp import ClientResponseError
@@ -21,12 +24,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from homeassistant.components.climate import HVACAction, HVACMode
 from homeassistant.const import CONF_SCAN_INTERVAL
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from custom_components.kalo_smart.api import (
     DEFAULT_RETRY_AFTER,
+    WRITE_RETRY_DELAYS,
     KaloSmartApiClient,
+    KaloSmartAuthError,
+    KaloSmartError,
     KaloSmartRateLimitError,
+    KaloSmartServerError,
     _parse_retry_after,
     device_eui,
 )
@@ -35,7 +43,12 @@ from custom_components.kalo_smart.climate import (
     KaloSmartClimate,
     _Pending,
 )
-from custom_components.kalo_smart.coordinator import build_data, resolve_scan_interval
+from custom_components.kalo_smart.coordinator import (
+    KaloSmartCoordinator,
+    _first_error,
+    build_data,
+    resolve_scan_interval,
+)
 
 FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "api_payloads.json").read_text())
 
@@ -234,7 +247,7 @@ def test_manual_room_maps_to_heat(data):
     entity = _climate(data, "1_badezimmer")
     assert entity.hvac_mode == HVACMode.HEAT
     assert entity.hvac_action == HVACAction.IDLE
-    assert entity.target_temperature == 22.0
+    assert entity.native_target_temperature == 22.0
     assert entity.current_humidity == 47
 
 
@@ -256,12 +269,19 @@ def test_pending_value_wins_until_confirmed(data):
     """A requested setpoint is shown straight away, before the backend agrees."""
     entity = _climate(data, "1_badezimmer")
     entity._pending_temperature = _Pending(25.0, dt_util.utcnow() + PENDING_TIMEOUT)
-    assert entity.target_temperature == 25.0
+    assert entity.native_target_temperature == 25.0
 
     # Once it goes stale the backend's value is trusted again.
     entity._pending_temperature = _Pending(25.0, dt_util.utcnow() - timedelta(seconds=1))
     entity._handle_coordinator_update = lambda: None  # no hass to write state to
     assert entity._pending_temperature.expired
+
+
+def test_climate_uses_the_native_temperature_members():
+    """The members without native_ stop working in Home Assistant 2027.11."""
+    deprecated = {"temperature_unit", "current_temperature", "target_temperature"}
+    deprecated |= {f"_attr_{name}" for name in deprecated}
+    assert deprecated.isdisjoint(vars(KaloSmartClimate))
 
 
 # -- Retry-After parsing ----------------------------------------------------
@@ -332,9 +352,13 @@ class _FakeSession:
     def __init__(self, responses):
         self._responses = list(responses)
         self.calls = 0
+        self.urls: list[str] = []
+        self.tokens: list[str] = []
 
-    async def request(self, *args, **kwargs):
+    async def request(self, method, url, **kwargs):
         self.calls += 1
+        self.urls.append(str(url))
+        self.tokens.append(kwargs["headers"]["Authorization"])
         return self._responses.pop(0)
 
 
@@ -467,3 +491,293 @@ def test_scan_interval_is_clamped(stored, expected_seconds):
 def test_scan_interval_falls_back_on_junk(stored):
     """Anything unparseable falls back to the default rather than raising."""
     assert resolve_scan_interval({CONF_SCAN_INTERVAL: stored}) == timedelta(seconds=60)
+
+
+# -- shared Retry-After cooldown ----------------------------------------------
+
+
+def _ok(body="[]"):
+    return _FakeResponse(200, {"Content-Type": "application/json"}, body)
+
+
+async def test_concurrent_requests_wait_out_a_429_instead_of_sending(no_sleep):
+    """Requests issued during a Retry-After pause wait for it, not hit the backend."""
+    session = _FakeSession([_FakeResponse(429, {"Retry-After": "2"}), _ok(), _ok(), _ok()])
+    client = _client(session)
+
+    await asyncio.gather(*(client._request("GET", "https://example.test/x") for _ in range(3)))
+
+    # One 429 and its retry, then one request each for the other two.
+    assert session.calls == 4
+    assert len(no_sleep) == 3
+    assert all(0 < s <= 2.0 for s in no_sleep)
+
+
+async def test_long_retry_after_blocks_later_requests_without_sending(no_sleep):
+    """Nothing goes out while a long Retry-After is in force."""
+    session = _FakeSession([_FakeResponse(429, {"Retry-After": "600"})])
+    client = _client(session)
+
+    with pytest.raises(KaloSmartRateLimitError):
+        await client._request("GET", "https://example.test/x")
+    with pytest.raises(KaloSmartRateLimitError) as err:
+        await client._request("PUT", "https://example.test/y", json=1)
+
+    assert session.calls == 1
+    assert 590 < err.value.retry_after <= 600
+    assert no_sleep == []
+
+
+async def test_requests_resume_once_the_cooldown_has_passed(no_sleep):
+    """An expired pause is forgotten."""
+    session = _FakeSession([_ok()])
+    client = _client(session)
+    client._blocked_until = time.monotonic() - 1
+
+    assert await client._request("GET", "https://example.test/x") == []
+    assert client.retry_after_remaining is None
+    assert no_sleep == []
+
+
+async def test_concurrent_401s_renew_the_token_once():
+    """Several requests rejected together share one token renewal."""
+    session = _FakeSession([_FakeResponse(401)] * 3 + [_ok()] * 3)
+    client = _client(session)
+    client._refresh_token = "refresh"
+    renewals = []
+
+    def fake_refresh():
+        time.sleep(0.05)  # runs in an executor; let the other requests pile up
+        renewals.append(1)
+        return "new-token", "refresh", "id"
+
+    client._refresh_blocking = fake_refresh
+
+    await asyncio.gather(*(client._request("GET", "https://example.test/x") for _ in range(3)))
+
+    assert len(renewals) == 1
+    assert session.tokens[:3] == ["Bearer token"] * 3
+    assert session.tokens[3:] == ["Bearer new-token"] * 3
+
+
+async def test_ids_are_escaped_into_one_path_segment():
+    """A hostile id cannot steer the request to another path."""
+    session = _FakeSession([_ok("")])
+    await _client(session).async_set_target_temperature("../v2/devices?x=1", 21.0)
+
+    assert session.urls == [
+        "https://api.beyonnex.io/homer/rooms/..%2Fv2%2Fdevices%3Fx%3D1/temperature"
+    ]
+
+
+async def test_redirect_is_an_error_not_a_success():
+    """Redirects are not followed, and must not read as an empty success."""
+    session = _FakeSession([_FakeResponse(302, {"Location": "https://elsewhere.test/"})])
+    with pytest.raises(KaloSmartError):
+        await _client(session)._request("GET", "https://example.test/x")
+
+
+# -- coordinator back-off -----------------------------------------------------
+
+
+def test_first_error_prefers_auth_then_rate_limit():
+    """The failure that needs the user wins over one that just needs patience."""
+    rate = KaloSmartRateLimitError("slow down", retry_after=10)
+    auth = KaloSmartAuthError("nope")
+    other = KaloSmartError("boom")
+
+    assert _first_error(ExceptionGroup("x", [other, rate, auth])) is auth
+    assert _first_error(ExceptionGroup("x", [other, rate])) is rate
+    assert _first_error(ExceptionGroup("x", [other])) is other
+    with pytest.raises(ExceptionGroup):
+        _first_error(ExceptionGroup("x", [ValueError()]))
+
+
+def _fake_coordinator(interval=60):
+    return SimpleNamespace(
+        config_entry=SimpleNamespace(options={CONF_SCAN_INTERVAL: interval}),
+        update_interval=timedelta(seconds=interval),
+    )
+
+
+def test_long_retry_after_stretches_the_poll_interval_then_restores_it():
+    """Polling slows to the backend's pause, and recovers after a good poll."""
+    coordinator = _fake_coordinator()
+
+    KaloSmartCoordinator._back_off(coordinator, 599.2)
+    assert coordinator.update_interval == timedelta(seconds=600)
+
+    KaloSmartCoordinator._restore_interval(coordinator)
+    assert coordinator.update_interval == timedelta(seconds=60)
+
+
+@pytest.mark.parametrize("retry_after", [None, 5.0, 60.0])
+def test_short_retry_after_leaves_the_interval_alone(retry_after):
+    """A pause no longer than the interval is already covered by it."""
+    coordinator = _fake_coordinator()
+    KaloSmartCoordinator._back_off(coordinator, retry_after)
+    assert coordinator.update_interval == timedelta(seconds=60)
+
+
+def test_back_off_is_capped_at_the_maximum_interval():
+    """A day-long Retry-After still polls hourly; the client refuses locally meanwhile."""
+    coordinator = _fake_coordinator()
+    KaloSmartCoordinator._back_off(coordinator, 86400)
+    assert coordinator.update_interval == timedelta(seconds=3600)
+
+
+# -- recover-sources path safety ----------------------------------------------
+
+
+def _load_recover_sources():
+    path = Path(__file__).resolve().parents[1] / "docs" / "recover-sources.py"
+    spec = importlib.util.spec_from_file_location("recover_sources", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("webpack:///./src/app/app.ts", "src/app/app.ts"),
+        ("../../src/main.ts", "src/main.ts"),
+        ("....//....//etc/passwd", "..../..../etc/passwd"),  # stays inside out
+        ("/etc/passwd", "etc/passwd"),
+        ("..\\..\\evil.ts", "evil.ts"),
+        ("C:\\Windows\\evil.ts", None),
+        ("../..", None),
+    ],
+)
+def test_recover_sources_never_writes_outside_out(tmp_path, source, expected):
+    """A crafted source map cannot place files outside the output folder."""
+    module = _load_recover_sources()
+    dest = module.safe_destination(tmp_path, source)
+    if expected is None:
+        assert dest is None
+    else:
+        assert dest == tmp_path.resolve() / expected
+
+
+# -- failed commands ----------------------------------------------------------
+
+
+async def test_write_is_repeated_after_a_500(no_sleep):
+    """The backend's sporadic 500 on a valid setpoint is worked around."""
+    session = _FakeSession([_FakeResponse(500, body="oops"), _ok("")])
+    await _client(session).async_set_target_temperature("room", 21.0)
+
+    assert session.calls == 2
+    assert no_sleep == [WRITE_RETRY_DELAYS[0]]
+
+
+async def test_write_gives_up_after_the_last_retry(no_sleep):
+    """A backend that stays broken is reported, not retried forever."""
+    session = _FakeSession([_FakeResponse(500)] * 3)
+    with pytest.raises(KaloSmartServerError):
+        await _client(session).async_set_target_temperature("room", 21.0)
+
+    assert session.calls == 3
+    assert no_sleep == list(WRITE_RETRY_DELAYS)
+
+
+async def test_rejected_write_is_not_repeated(no_sleep):
+    """A 4xx means the command itself is wrong; sending it again cannot help."""
+    session = _FakeSession([_FakeResponse(400)])
+    with pytest.raises(KaloSmartError):
+        await _client(session).async_set_target_temperature("room", 99.0)
+
+    assert session.calls == 1
+    assert no_sleep == []
+
+
+async def test_reads_are_not_repeated_after_a_500(no_sleep):
+    """Polling has its own schedule and needs no extra attempts."""
+    session = _FakeSession([_FakeResponse(500)])
+    with pytest.raises(KaloSmartServerError):
+        await _client(session).async_get_rooms()
+
+    assert session.calls == 1
+
+
+def _write_coordinator(data, session):
+    """Build a coordinator far enough to send commands."""
+    coordinator = KaloSmartCoordinator.__new__(KaloSmartCoordinator)
+    coordinator.data = data
+    coordinator.client = _client(session)
+    coordinator._write_lock = asyncio.Lock()
+    coordinator.refreshes = 0
+
+    async def refresh():
+        coordinator.refreshes += 1
+
+    coordinator.async_request_refresh = refresh
+    return coordinator
+
+
+def _commandable(data, room_id, session):
+    """Build a climate entity that can send commands but has no hass."""
+    entity = _climate(data, room_id)
+    entity.coordinator = _write_coordinator(data, session)
+    entity.async_write_ha_state = lambda: None
+    return entity
+
+
+async def test_failed_setpoint_is_not_shown_as_if_it_worked(data, no_sleep):
+    """After a failure the entity reports the backend's setpoint again."""
+    entity = _commandable(data, "1_badezimmer", _FakeSession([_FakeResponse(500)] * 3))
+
+    with pytest.raises(HomeAssistantError):
+        await entity.async_set_temperature(temperature=18.5)
+
+    assert entity.native_target_temperature == 22.0
+    assert entity.coordinator.refreshes == 1
+
+
+async def test_successful_setpoint_stays_pending(data, no_sleep):
+    """A command accepted on the second attempt is shown until confirmed."""
+    entity = _commandable(
+        data, "1_badezimmer", _FakeSession([_FakeResponse(500), _ok("")])
+    )
+    await entity.async_set_temperature(temperature=18.5)
+
+    assert entity.native_target_temperature == 18.5
+    assert entity.coordinator.refreshes == 1
+
+
+async def test_failed_mode_change_is_reverted(data, no_sleep):
+    """The same goes for switching a room off."""
+    entity = _commandable(data, "1_badezimmer", _FakeSession([_FakeResponse(500)] * 3))
+
+    with pytest.raises(HomeAssistantError):
+        await entity.async_set_hvac_mode(HVACMode.OFF)
+
+    assert entity.hvac_mode == HVACMode.HEAT
+
+
+async def test_retries_cannot_overtake_a_newer_setpoint(data, monkeypatch):
+    """The newest command is sent last, and an older failure leaves it alone."""
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _seconds: real_sleep(0))
+
+    class Recording(_FakeSession):
+        bodies: ClassVar[list[float]] = []
+
+        async def request(self, method, url, **kwargs):
+            self.bodies.append(kwargs["json"])
+            await real_sleep(0)
+            return await super().request(method, url, **kwargs)
+
+    session = Recording([_FakeResponse(500)] * 3 + [_ok("")])
+    entity = _commandable(data, "1_badezimmer", session)
+
+    old, new = await asyncio.gather(
+        entity.async_set_temperature(temperature=18.0),
+        entity.async_set_temperature(temperature=21.0),
+        return_exceptions=True,
+    )
+
+    assert isinstance(old, HomeAssistantError)
+    assert new is None
+    assert session.bodies == [18.0, 18.0, 18.0, 21.0]
+    assert entity.native_target_temperature == 21.0

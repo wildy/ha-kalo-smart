@@ -10,11 +10,13 @@ import asyncio
 import logging
 import math
 import re
+import time
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from http import HTTPStatus
 from json import loads as json_loads
 from typing import Any
+from urllib.parse import quote
 
 from aiohttp import ClientError, ClientResponseError, ClientSession, ClientTimeout
 
@@ -42,6 +44,10 @@ DEFAULT_RETRY_AFTER = 5.0
 # should fail visibly rather than hang.
 MAX_RETRY_AFTER_WAIT = 30.0
 
+# Pauses before repeating a write the backend answered with a 5xx. It does that
+# now and then for perfectly valid commands that succeed when sent again.
+WRITE_RETRY_DELAYS = (2.0, 5.0)
+
 
 class KaloSmartError(Exception):
     """Base error for this client."""
@@ -55,6 +61,10 @@ class KaloSmartConnectionError(KaloSmartError):
     """The backend could not be reached."""
 
 
+class KaloSmartServerError(KaloSmartError):
+    """The backend failed on its own side (HTTP 5xx)."""
+
+
 class KaloSmartRateLimitError(KaloSmartError):
     """The backend asked us to slow down."""
 
@@ -64,15 +74,31 @@ class KaloSmartRateLimitError(KaloSmartError):
         self.retry_after = retry_after
 
 
+def _seg(value: str) -> str:
+    """Percent-encode one URL path segment.
+
+    Ids come from the backend; a `/`, `?` or `..` in one must not be able to
+    steer the bearer token to a different path.
+    """
+    return quote(str(value), safe="")
+
+
 async def _decode(response: Any, method: str, url: str) -> Any:
     """Turn a successful response into the value the caller expects."""
+    # Redirects are not followed (nothing here expects one), so a 3xx would
+    # otherwise slip through raise_for_status as if it were a success.
+    if HTTPStatus.MULTIPLE_CHOICES <= response.status < HTTPStatus.BAD_REQUEST:
+        raise KaloSmartError(f"{method} {url} answered with redirect {response.status}")
     try:
         response.raise_for_status()
     except ClientResponseError as err:
         body = await response.text()
-        raise KaloSmartError(
-            f"{method} {url} failed with {response.status}: {body[:200]}"
-        ) from err
+        kind = (
+            KaloSmartServerError
+            if response.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+            else KaloSmartError
+        )
+        raise kind(f"{method} {url} failed with {response.status}: {body[:200]}") from err
 
     if response.status == HTTPStatus.NO_CONTENT:
         return None
@@ -138,6 +164,27 @@ class KaloSmartApiClient:
         self._refresh_token: str | None = None
         self._id_token: str | None = None
         self._auth_lock = asyncio.Lock()
+        # Monotonic deadline set by a 429. Shared by every request this client
+        # makes, so concurrent calls wait out one pause instead of each
+        # retrying on its own, and nothing is sent while it is in force.
+        self._blocked_until: float | None = None
+
+    @property
+    def retry_after_remaining(self) -> float | None:
+        """Seconds left on the backend's last Retry-After, or None if clear."""
+        if self._blocked_until is None:
+            return None
+        remaining = self._blocked_until - time.monotonic()
+        if remaining <= 0:
+            self._blocked_until = None
+            return None
+        return remaining
+
+    def _extend_cooldown(self, seconds: float) -> None:
+        """Push the shared deadline out to at least `seconds` from now."""
+        deadline = time.monotonic() + seconds
+        if self._blocked_until is None or deadline > self._blocked_until:
+            self._blocked_until = deadline
 
     # -- authentication -----------------------------------------------------
 
@@ -213,19 +260,36 @@ class KaloSmartApiClient:
 
         return user.access_token, user.refresh_token or self._refresh_token, user.id_token
 
+    async def _login_locked(self) -> None:
+        """Perform a full login. The caller holds the auth lock."""
+        (
+            self._access_token,
+            self._refresh_token,
+            self._id_token,
+        ) = await self._run_blocking(self._authenticate_blocking)
+        _LOGGER.debug("Authenticated with Cognito as %s", self._email)
+
     async def async_login(self) -> None:
         """Authenticate, replacing any existing session."""
         async with self._auth_lock:
-            (
-                self._access_token,
-                self._refresh_token,
-                self._id_token,
-            ) = await self._run_blocking(self._authenticate_blocking)
-            _LOGGER.debug("Authenticated with Cognito as %s", self._email)
+            await self._login_locked()
 
-    async def _async_reauthenticate(self) -> None:
-        """Refresh the access token, falling back to a full login."""
+    async def _async_ensure_login(self) -> None:
+        """Log in unless a concurrent request already did."""
         async with self._auth_lock:
+            if self._access_token is None:
+                await self._login_locked()
+
+    async def _async_reauthenticate(self, stale_token: str | None) -> None:
+        """Refresh the access token, falling back to a full login.
+
+        `stale_token` is the token the rejected request carried. When several
+        requests are rejected together, only the first renews; the rest find
+        the token already replaced and reuse it.
+        """
+        async with self._auth_lock:
+            if self._access_token is not None and self._access_token != stale_token:
+                return
             if self._refresh_token:
                 try:
                     (
@@ -237,11 +301,7 @@ class KaloSmartApiClient:
                 except KaloSmartAuthError:
                     _LOGGER.debug("Refresh token no longer valid, logging in again")
 
-            (
-                self._access_token,
-                self._refresh_token,
-                self._id_token,
-            ) = await self._run_blocking(self._authenticate_blocking)
+            await self._login_locked()
 
     # -- transport ----------------------------------------------------------
 
@@ -257,13 +317,30 @@ class KaloSmartApiClient:
         """Send one authenticated request.
 
         Renews the token once on a 401/403, and waits out a 429 once when the
-        backend asks for a short enough pause.
+        backend asks for a short enough pause. While a Retry-After from any
+        earlier request is still running, nothing is sent: the call waits it
+        out if it is short, and fails at once otherwise.
         """
-        if self._access_token is None:
-            await self.async_login()
+        if _rate_limit_retry:
+            remaining = self.retry_after_remaining
+            if remaining is not None:
+                if remaining > MAX_RETRY_AFTER_WAIT:
+                    raise KaloSmartRateLimitError(
+                        f"{method} {url} not sent; backend asked to retry after "
+                        f"{remaining:.0f}s",
+                        retry_after=remaining,
+                    )
+                _LOGGER.debug("Waiting %.1fs for Retry-After before %s", remaining, url)
+                await asyncio.sleep(remaining)
+                # That was this call's one wait; another 429 is final.
+                _rate_limit_retry = False
 
+        if self._access_token is None:
+            await self._async_ensure_login()
+
+        token = self._access_token
         headers = {
-            "Authorization": f"Bearer {self._access_token}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "App-Version": APP_VERSION,
         }
@@ -275,6 +352,7 @@ class KaloSmartApiClient:
                 headers=headers,
                 json=json,
                 timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
             )
         except TimeoutError as err:
             raise KaloSmartConnectionError(f"Timeout calling {url}") from err
@@ -293,6 +371,7 @@ class KaloSmartApiClient:
             elif response.status == HTTPStatus.TOO_MANY_REQUESTS:
                 retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                 wait_for = DEFAULT_RETRY_AFTER if retry_after is None else retry_after
+                self._extend_cooldown(wait_for)
                 if not _rate_limit_retry or wait_for > MAX_RETRY_AFTER_WAIT:
                     raise KaloSmartRateLimitError(
                         f"{method} {url} was rate limited"
@@ -311,7 +390,7 @@ class KaloSmartApiClient:
         # rather than held open across a renewal or a Retry-After pause.
         if response.status in _AUTH_STATUSES:
             _LOGGER.debug("Got %s from %s, renewing token", response.status, url)
-            await self._async_reauthenticate()
+            await self._async_reauthenticate(token)
             return await self._request(
                 method,
                 url,
@@ -320,6 +399,8 @@ class KaloSmartApiClient:
                 _rate_limit_retry=_rate_limit_retry,
             )
 
+        # A concurrent 429 may have pushed the shared deadline further out.
+        wait_for = max(wait_for, self.retry_after_remaining or 0.0)
         _LOGGER.debug("Rate limited by %s, waiting %.1fs before one retry", url, wait_for)
         await asyncio.sleep(wait_for)
         return await self._request(
@@ -329,6 +410,22 @@ class KaloSmartApiClient:
             _auth_retry=_auth_retry,
             _rate_limit_retry=False,
         )
+
+    async def _write(self, method: str, url: str, *, json: Any) -> None:
+        """Send a command, repeating it when the backend answers with a 5xx.
+
+        Safe because every write sets an absolute value, so a command that did
+        get through before the error is merely sent twice.
+        """
+        for delay in WRITE_RETRY_DELAYS:
+            try:
+                await self._request(method, url, json=json)
+            except KaloSmartServerError as err:
+                _LOGGER.debug("%s; repeating in %.0fs", err, delay)
+                await asyncio.sleep(delay)
+            else:
+                return
+        await self._request(method, url, json=json)
 
     # -- reads --------------------------------------------------------------
 
@@ -351,7 +448,7 @@ class KaloSmartApiClient:
         """Return the user's custom room names as {room_id: name}."""
         result = await self._request(
             "GET",
-            f"{RESIDENT_DATA_BASE_URL}api/v1/room-groups/{room_group_id}/room-names",
+            f"{RESIDENT_DATA_BASE_URL}api/v1/room-groups/{_seg(room_group_id)}/room-names",
         )
         return result or {}
 
@@ -359,41 +456,41 @@ class KaloSmartApiClient:
 
     async def async_set_target_temperature(self, room_id: str, temperature: float) -> None:
         """Set a room's setpoint. The body is a bare JSON number."""
-        await self._request(
-            "PUT", f"{BACKEND_BASE_URL}rooms/{room_id}/temperature", json=temperature
+        await self._write(
+            "PUT", f"{BACKEND_BASE_URL}rooms/{_seg(room_id)}/temperature", json=temperature
         )
 
     async def async_set_room_off(self, room_id: str, off: bool) -> None:
         """Turn a room off, or hand control back to manual/schedule."""
-        await self._request(
+        await self._write(
             "PUT",
-            f"{BACKEND_BASE_URL}v2/rooms/{room_id}/operational-mode",
+            f"{BACKEND_BASE_URL}v2/rooms/{_seg(room_id)}/operational-mode",
             json={"mode": MODE_OFF if off else MODE_ON},
         )
 
     async def async_set_schedule_active(self, room_id: str, active: bool) -> None:
         """Enable or disable a room's schedule (auto mode)."""
-        await self._request(
-            "POST", f"{BACKEND_BASE_URL}schedulers/{room_id}/state", json=active
+        await self._write(
+            "POST", f"{BACKEND_BASE_URL}schedulers/{_seg(room_id)}/state", json=active
         )
 
     async def async_set_open_window_detection(self, room_id: str, enabled: bool) -> None:
         """Toggle open-window detection for a room."""
-        await self._request(
-            "PUT", f"{BACKEND_BASE_URL}rooms/{room_id}/openWindowDetection", json=enabled
+        await self._write(
+            "PUT", f"{BACKEND_BASE_URL}rooms/{_seg(room_id)}/openWindowDetection", json=enabled
         )
 
     async def async_set_child_lock(self, eui: str, enabled: bool) -> None:
         """Toggle the child lock on one thermostat, addressed by bare EUI."""
-        await self._request(
-            "PUT", f"{BACKEND_BASE_URL}devices/{eui}/childLock", json=enabled
+        await self._write(
+            "PUT", f"{BACKEND_BASE_URL}devices/{_seg(eui)}/childLock", json=enabled
         )
 
     async def async_set_room_group_profile(self, room_group_id: str, profile: str) -> None:
         """Switch a home between the away and schedule profiles."""
-        await self._request(
+        await self._write(
             "PUT",
-            f"{RESIDENT_DATA_BASE_URL}api/v1/room-groups/{room_group_id}/profile",
+            f"{RESIDENT_DATA_BASE_URL}api/v1/room-groups/{_seg(room_group_id)}/profile",
             json={"name": profile},
         )
 

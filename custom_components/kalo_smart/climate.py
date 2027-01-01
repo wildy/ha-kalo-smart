@@ -15,6 +15,7 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -61,7 +62,7 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
     """A room's heating, as the KALO Smart app presents it."""
 
     _attr_name = None
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = TEMPERATURE_STEP
     _attr_hvac_modes: ClassVar[list[HVACMode]] = [
         HVACMode.OFF,
@@ -84,7 +85,7 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
     # -- state --------------------------------------------------------------
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Average measured temperature across the room's thermostats."""
         return self.room.current_temperature
 
@@ -95,7 +96,7 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
         return None if humidity is None else round(humidity)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """The room's setpoint, or what we last asked it to be."""
         if self._pending_temperature is not None:
             return self._pending_temperature.value
@@ -152,19 +153,20 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
         if temperature is None:
             return
 
-        self._pending_temperature = _Pending(
-            temperature, dt_util.utcnow() + PENDING_TIMEOUT
-        )
+        pending_temperature = _Pending(temperature, dt_util.utcnow() + PENDING_TIMEOUT)
+        self._pending_temperature = pending_temperature
+        pending_mode: _Pending | None = None
         # A room that is off ignores setpoints, so bring it back first.
         calls = []
         if self.room.is_off:
             calls.append(self.coordinator.client.async_set_room_off(self._room_id, False))
             # Clearing the mode hands the room back to whatever it was doing
             # before, so the schedule flag decides where it lands.
-            self._pending_hvac_mode = _Pending(
+            pending_mode = _Pending(
                 HVACMode.AUTO if self.room.is_schedule_active else HVACMode.HEAT,
                 dt_util.utcnow() + PENDING_TIMEOUT,
             )
+            self._pending_hvac_mode = pending_mode
         calls.append(
             self.coordinator.client.async_set_target_temperature(
                 self._room_id, temperature
@@ -172,7 +174,7 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
         )
 
         self.async_write_ha_state()
-        await self.coordinator.async_apply(*calls)
+        await self._async_apply_or_revert(calls, pending_temperature, pending_mode)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Switch the room between off, manual and schedule."""
@@ -195,9 +197,10 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
         if not calls:
             return
 
-        self._pending_hvac_mode = _Pending(hvac_mode, dt_util.utcnow() + PENDING_TIMEOUT)
+        pending_mode = _Pending(hvac_mode, dt_util.utcnow() + PENDING_TIMEOUT)
+        self._pending_hvac_mode = pending_mode
         self.async_write_ha_state()
-        await self.coordinator.async_apply(*calls)
+        await self._async_apply_or_revert(calls, None, pending_mode)
 
     async def async_turn_off(self) -> None:
         """Turn the room's heating off."""
@@ -210,6 +213,28 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
         )
 
     # -- pending bookkeeping ------------------------------------------------
+
+    async def _async_apply_or_revert(
+        self,
+        calls: list[Any],
+        temperature: _Pending | None,
+        hvac_mode: _Pending | None,
+    ) -> None:
+        """Send the calls, and stop showing their values if they fail.
+
+        Without this the entity claims a setpoint the backend rejected for the
+        whole of PENDING_TIMEOUT. Only this command's own values are dropped; a
+        newer command may have replaced them in the meantime.
+        """
+        try:
+            await self.coordinator.async_apply(*calls)
+        except HomeAssistantError:
+            if temperature is not None and self._pending_temperature is temperature:
+                self._pending_temperature = None
+            if hvac_mode is not None and self._pending_hvac_mode is hvac_mode:
+                self._pending_hvac_mode = None
+            self.async_write_ha_state()
+            raise
 
     @callback
     def _handle_coordinator_update(self) -> None:
