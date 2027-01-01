@@ -247,7 +247,7 @@ def test_manual_room_maps_to_heat(data):
     entity = _climate(data, "1_badezimmer")
     assert entity.hvac_mode == HVACMode.HEAT
     assert entity.hvac_action == HVACAction.IDLE
-    assert entity.target_temperature == 22.0
+    assert entity.native_target_temperature == 22.0
     assert entity.current_humidity == 47
 
 
@@ -269,12 +269,19 @@ def test_pending_value_wins_until_confirmed(data):
     """A requested setpoint is shown straight away, before the backend agrees."""
     entity = _climate(data, "1_badezimmer")
     entity._pending_temperature = _Pending(25.0, dt_util.utcnow() + PENDING_TIMEOUT)
-    assert entity.target_temperature == 25.0
+    assert entity.native_target_temperature == 25.0
 
     # Once it goes stale the backend's value is trusted again.
     entity._pending_temperature = _Pending(25.0, dt_util.utcnow() - timedelta(seconds=1))
     entity._handle_coordinator_update = lambda: None  # no hass to write state to
     assert entity._pending_temperature.expired
+
+
+def test_climate_uses_the_native_temperature_members():
+    """The members without native_ stop working in Home Assistant 2027.11."""
+    deprecated = {"temperature_unit", "current_temperature", "target_temperature"}
+    deprecated |= {f"_attr_{name}" for name in deprecated}
+    assert deprecated.isdisjoint(vars(KaloSmartClimate))
 
 
 # -- Retry-After parsing ----------------------------------------------------
@@ -723,7 +730,7 @@ async def test_failed_setpoint_is_not_shown_as_if_it_worked(data, no_sleep):
     with pytest.raises(HomeAssistantError):
         await entity.async_set_temperature(temperature=18.5)
 
-    assert entity.target_temperature == 22.0
+    assert entity.native_target_temperature == 22.0
     assert entity.coordinator.refreshes == 1
 
 
@@ -734,7 +741,7 @@ async def test_successful_setpoint_stays_pending(data, no_sleep):
     )
     await entity.async_set_temperature(temperature=18.5)
 
-    assert entity.target_temperature == 18.5
+    assert entity.native_target_temperature == 18.5
     assert entity.coordinator.refreshes == 1
 
 
@@ -773,4 +780,4 @@ async def test_retries_cannot_overtake_a_newer_setpoint(data, monkeypatch):
     assert isinstance(old, HomeAssistantError)
     assert new is None
     assert session.bodies == [18.0, 18.0, 18.0, 21.0]
-    assert entity.target_temperature == 21.0
+    assert entity.native_target_temperature == 21.0

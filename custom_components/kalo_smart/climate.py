@@ -62,7 +62,7 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
     """A room's heating, as the KALO Smart app presents it."""
 
     _attr_name = None
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = TEMPERATURE_STEP
     _attr_hvac_modes: ClassVar[list[HVACMode]] = [
         HVACMode.OFF,
@@ -85,7 +85,7 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
     # -- state --------------------------------------------------------------
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Average measured temperature across the room's thermostats."""
         return self.room.current_temperature
 
@@ -96,7 +96,7 @@ class KaloSmartClimate(KaloRoomEntity, ClimateEntity):
         return None if humidity is None else round(humidity)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """The room's setpoint, or what we last asked it to be."""
         if self._pending_temperature is not None:
             return self._pending_temperature.value

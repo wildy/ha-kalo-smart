@@ -74,8 +74,8 @@ Add this repository as a custom repository of type *Integration*, install
 Copy `custom_components/kalo_smart` into your `config/custom_components/` and
 restart Home Assistant.
 
-Requires **Home Assistant 2025.3 or newer** — that is the release that
-introduced `AddConfigEntryEntitiesCallback`, which the platforms are built on.
+Requires **Home Assistant 2026.11 or newer** — that is the release that
+introduced the `native_` temperature properties the climate entity provides.
 
 ## Configuration
 
@@ -135,9 +135,8 @@ The app is Ionic/Angular under Capacitor and ships source maps with
 ## Status
 
 Built from a complete read of the app's own source. **Running against a live
-account**, installed through HACS. Also covered by unit tests, and the 2025.3
-floor was checked symbol by symbol against that release's source rather than
-assumed.
+account**, installed through HACS. Also covered by unit tests, which pass on
+both the 2026.11.0 floor and 2026.12.
 
 Two details were never settled from the app's source alone, and both are still
 guesses unless your own installation says otherwise. If one looks wrong, the
