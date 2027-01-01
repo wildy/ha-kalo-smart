@@ -253,6 +253,22 @@ def resolve_scan_interval(options: Mapping[str, Any]) -> timedelta:
     )
 
 
+def _first_error(errors: BaseExceptionGroup) -> BaseException:
+    """Pick the failure that matters most from a TaskGroup's errors.
+
+    Auth problems come first (they need the user), then rate limiting (it
+    changes how we poll), then anything else from the client. An exception
+    this module does not know about is re-raised as it is.
+    """
+    for kind in (KaloSmartAuthError, KaloSmartRateLimitError, KaloSmartError):
+        match = errors.subgroup(kind)
+        if match is not None:
+            while isinstance(match, BaseExceptionGroup):
+                match = match.exceptions[0]
+            return match
+    raise errors
+
+
 def build_data(
     homes_raw: list[dict[str, Any]],
     rooms_raw: list[dict[str, Any]],
@@ -320,21 +336,33 @@ class KaloSmartCoordinator(DataUpdateCoordinator[KaloSmartData]):
     async def _async_update_data(self) -> KaloSmartData:
         """Pull the full picture, the way the app's own polling does."""
         try:
-            homes_raw, rooms_raw, devices_raw = await asyncio.gather(
-                self.client.async_get_room_groups(),
-                self.client.async_get_rooms(),
-                self.client.async_get_devices(),
-            )
-        except KaloSmartAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except KaloSmartError as err:
+            # A TaskGroup, unlike gather, cancels the other requests as soon as
+            # one fails, so they cannot keep retrying after the update is over.
+            async with asyncio.TaskGroup() as group:
+                homes_task = group.create_task(self.client.async_get_room_groups())
+                rooms_task = group.create_task(self.client.async_get_rooms())
+                devices_task = group.create_task(self.client.async_get_devices())
+        except ExceptionGroup as errors:
+            err = _first_error(errors)
+            if isinstance(err, KaloSmartAuthError):
+                raise ConfigEntryAuthFailed(str(err)) from err
+            if isinstance(err, KaloSmartRateLimitError):
+                self._back_off(err.retry_after)
             raise UpdateFailed(str(err)) from err
+
+        homes_raw = homes_task.result()
+        rooms_raw = rooms_task.result()
+        devices_raw = devices_task.result()
+        self._restore_interval()
 
         for home in homes_raw:
             home_id = home.get("id")
             if home_id and home_id not in self._room_names:
                 try:
                     self._room_names[home_id] = await self.client.async_get_room_names(home_id)
+                except KaloSmartRateLimitError as err:
+                    # Not cached: try again on a later poll once the pause ends.
+                    _LOGGER.debug("Room names for %s deferred: %s", home_id, err)
                 except KaloSmartError as err:
                     # Names are cosmetic; fall back to the usage type.
                     _LOGGER.debug("Could not fetch room names for %s: %s", home_id, err)
@@ -348,6 +376,33 @@ class KaloSmartCoordinator(DataUpdateCoordinator[KaloSmartData]):
             len(data.devices),
         )
         return data
+
+    def _back_off(self, retry_after: float | None) -> None:
+        """Stretch the poll interval to cover a Retry-After longer than it.
+
+        Polling on schedule regardless would keep hitting a backend that has
+        asked us to stop, which is how a throttle turns into a block.
+        """
+        if retry_after is None:
+            return
+        normal = resolve_scan_interval(self.config_entry.options)
+        wait = timedelta(seconds=min(math.ceil(retry_after), MAX_SCAN_INTERVAL))
+        if wait > normal and wait != self.update_interval:
+            _LOGGER.warning(
+                "KALO Smart is rate limiting; polling every %ds until it recovers",
+                wait.total_seconds(),
+            )
+            self.update_interval = wait
+
+    def _restore_interval(self) -> None:
+        """Go back to the configured interval after a successful poll."""
+        normal = resolve_scan_interval(self.config_entry.options)
+        if self.update_interval != normal:
+            _LOGGER.info(
+                "KALO Smart rate limit cleared; polling every %ds again",
+                normal.total_seconds(),
+            )
+            self.update_interval = normal
 
     def invalidate_room_names(self) -> None:
         """Drop the cached room names so the next refresh re-fetches them."""

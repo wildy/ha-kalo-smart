@@ -14,10 +14,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import zipfile
 from pathlib import Path
 
 WEB_ROOT = "assets/public/"
+
+
+def safe_destination(out: Path, source: str) -> Path | None:
+    """Map a source-map path to a file under `out`, or None if it would escape.
+
+    Source maps come from an untrusted APK. String-stripping `../` is not
+    enough (`....//` collapses back into `../`), so the path is split into
+    parts, anything that is not a plain name is dropped, and the result is
+    checked against `out` once more after resolving.
+    """
+    # webpack:///./src/app.ts and similar carry a scheme-like prefix.
+    path = re.sub(r"^[A-Za-z][\w+.-]*://", "", source).replace("\\", "/")
+    parts = [p for p in path.split("/") if p not in ("", ".", "..")]
+    if not parts or ":" in parts[0]:  # nothing left, or a Windows drive letter
+        return None
+    root = out.resolve()
+    dest = root.joinpath(*parts).resolve()
+    return dest if dest.is_relative_to(root) and dest != root else None
 
 
 def main() -> None:
@@ -44,11 +63,13 @@ def main() -> None:
                 if not content:
                     continue
 
-                relative = source.replace("../", "").replace("./", "").lstrip("/")
-                if relative.startswith("node_modules"):
+                dest = safe_destination(args.out, source)
+                if dest is None:
+                    print(f"skipping unsafe path {source!r}")
+                    continue
+                if "node_modules" in dest.relative_to(args.out.resolve()).parts:
                     continue  # third-party; only the app's own code is interesting
 
-                dest = args.out / relative
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 # Several chunks embed the same file; keep the longest copy.
                 if dest.exists() and dest.stat().st_size >= len(content):

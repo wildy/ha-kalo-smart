@@ -29,7 +29,66 @@ CLIENT_ID = "7r3k7jf5a5eg23cu275ha3vbi5"
 APP_VERSION = "1.7.3"
 
 # Fields worth redacting from a dump someone might paste into an issue.
-SENSITIVE_KEYS = {"serial", "thingId", "id", "roomGroupId", "displayName", "email"}
+SENSITIVE_KEYS = {
+    "displayName",
+    "email",
+    "id",
+    "roomGroupId",
+    "roomId",
+    "roomIds",
+    "serial",
+    "thingId",
+    "userDeviceName",
+}
+
+
+class Redactor:
+    """Replace identifiers with stable placeholders, so a dump stays readable.
+
+    The same id always maps to the same placeholder, which keeps the links
+    between rooms, devices and homes visible without revealing them.
+    """
+
+    def __init__(self, enabled: bool) -> None:
+        """Pass-through unless `enabled`."""
+        self.enabled = enabled
+        self._seen: dict[str, str] = {}
+
+    def token(self, value: object) -> object:
+        """Return the placeholder for one identifier."""
+        if not self.enabled or value in (None, ""):
+            return value
+        if isinstance(value, list):
+            return [self.token(v) for v in value]
+        key = str(value)
+        if key not in self._seen:
+            self._seen[key] = f"<id-{len(self._seen) + 1}>"
+        return self._seen[key]
+
+    def __call__(self, obj: object) -> object:
+        """Redact a decoded JSON payload."""
+        if not self.enabled:
+            return obj
+        if isinstance(obj, dict):
+            return {
+                k: self.token(v) if k in SENSITIVE_KEYS else self(v) for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [self(v) for v in obj]
+        return obj
+
+    def names(self, names: dict[str, object]) -> object:
+        """Redact {home_id: {room_id: custom name}}, where ids are the keys."""
+        if not self.enabled:
+            return names
+        return {
+            self.token(home): (
+                {self.token(room): "<redacted>" for room in rooms}
+                if isinstance(rooms, dict)
+                else rooms
+            )
+            for home, rooms in names.items()
+        }
 
 
 def login(email: str, password: str) -> str:
@@ -41,24 +100,14 @@ def login(email: str, password: str) -> str:
     return user.access_token
 
 
-def redact(obj: object, enabled: bool) -> object:
-    """Blank out identifiers so a dump can be shared."""
-    if not enabled:
-        return obj
-    if isinstance(obj, dict):
-        return {
-            k: ("<redacted>" if k in SENSITIVE_KEYS and v else redact(v, enabled))
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list):
-        return [redact(v, enabled) for v in obj]
-    return obj
-
-
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--email", required=True)
-    parser.add_argument("--password", help="prompted for when omitted")
+    parser.add_argument(
+        "--password",
+        help="prompted for when omitted; passing it here leaves it in your shell "
+        "history and visible to other users in the process list",
+    )
     parser.add_argument(
         "--redact", action="store_true", help="blank identifiers in the output"
     )
@@ -68,6 +117,7 @@ async def main() -> int:
         help="set one room's target temperature, to test a write",
     )
     args = parser.parse_args()
+    redact = Redactor(args.redact)
 
     password = args.password or getpass.getpass("KALO Smart password: ")
 
@@ -107,19 +157,19 @@ async def main() -> int:
                 )
 
         print("\n=== room-groups ===")
-        print(json.dumps(redact(homes, args.redact), indent=2, ensure_ascii=False))
+        print(json.dumps(redact(homes), indent=2, ensure_ascii=False))
         print("\n=== room-names ===")
-        print(json.dumps(redact(names, args.redact), indent=2, ensure_ascii=False))
+        print(json.dumps(redact.names(names), indent=2, ensure_ascii=False))
         print("\n=== rooms ===")
-        print(json.dumps(redact(rooms, args.redact), indent=2, ensure_ascii=False))
+        print(json.dumps(redact(rooms), indent=2, ensure_ascii=False))
         print("\n=== devices ===")
-        print(json.dumps(redact(devices, args.redact), indent=2, ensure_ascii=False))
+        print(json.dumps(redact(devices), indent=2, ensure_ascii=False))
 
         print("\n=== summary ===")
         for room in rooms or []:
             room_devices = [d for d in devices or [] if d.get("roomId") == room.get("id")]
             print(
-                f"  {room.get('id'):30} {room.get('usageType', ''):16} "
+                f"  {redact.token(room.get('id'))!s:30} {room.get('usageType', ''):16} "
                 f"now={room.get('averageTemperature')}°C "
                 f"target={room.get('maximumTargetTemperature')}°C "
                 f"valve={room.get('radiatorStatus')} "
